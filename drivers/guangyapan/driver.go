@@ -399,9 +399,11 @@ func (d *GuangYaPan) Put(ctx context.Context, dstDir model.Obj, file model.FileS
 	if up == nil {
 		up = func(float64) {}
 	}
-	trace := &uploadTrace{started: time.Now(), cid: "unused", method: "none"}
-	ctx = context.WithValue(ctx, uploadTraceKey{}, trace)
-	defer trace.log(ctx, file.GetSize())
+	if log.IsLevelEnabled(log.DebugLevel) {
+		trace := &uploadTrace{started: time.Now(), cid: "unused", method: "none"}
+		ctx = context.WithValue(ctx, uploadTraceKey{}, trace)
+		defer trace.log(ctx, file.GetSize())
+	}
 
 	token, err := d.prepareUpload(ctx, parentID, name, file, &up)
 	if err != nil {
@@ -425,7 +427,9 @@ func (d *GuangYaPan) Put(ctx context.Context, dstDir model.Obj, file model.FileS
 		return nil, fmt.Errorf("create oss bucket failed: %w", err)
 	}
 
-	trace.oss = true
+	if trace := uploadTraceFrom(ctx); trace != nil {
+		trace.oss = true
+	}
 	if file.GetSize() == 0 {
 		if err := bucket.PutObject(token.ObjectPath, strings.NewReader(""), oss.WithContext(ctx)); err != nil {
 			return nil, uploadStateError{err}

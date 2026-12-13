@@ -185,6 +185,9 @@ func TestPutLargeRemoteCID(t *testing.T) {
 }
 
 func TestUploadDiagnostics(t *testing.T) {
+	oldLevel := log.GetLevel()
+	t.Cleanup(func() { log.SetLevel(oldLevel) })
+	log.SetLevel(log.DebugLevel)
 	for _, tc := range []struct {
 		name  string
 		steps []apiStep
@@ -218,6 +221,18 @@ func TestUploadDiagnostics(t *testing.T) {
 			}
 		})
 	}
+	t.Run("silent at info", func(t *testing.T) {
+		var output bytes.Buffer
+		old := log.StandardLogger().Out
+		log.SetOutput(&output)
+		t.Cleanup(func() { log.SetOutput(old) })
+		log.SetLevel(log.InfoLevel)
+		var src remoteSource
+		file := src.open(t, 100003, testGCID)
+		_, err := uploadDriver(t, tokenStep(pairRes, hit), pollStep).Put(t.Context(), &model.Object{ID: "dir"}, file, nil)
+		require.NoError(t, err)
+		require.NotContains(t, output.String(), "[GuangYaPan] upload")
+	})
 }
 
 func TestPutFallsBackToMD5(t *testing.T) {

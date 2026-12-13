@@ -211,7 +211,7 @@ func (t *uploadTrace) log(ctx context.Context, size int64) {
 	case ctx.Err() != nil:
 		result = "canceled"
 	}
-	log.Infof("[GuangYaPan] upload result=%s method=%s size=%d source_gcid=%t source_md5=%t cid=%s offsets=%v sample_bytes=%d sample_ms=%d responses=%v full_md5=%t oss=%t polls=%d api_wait_ms=%d put_ms=%d",
+	log.Debugf("[GuangYaPan] upload result=%s method=%s size=%d source_gcid=%t source_md5=%t cid=%s offsets=%v sample_bytes=%d sample_ms=%d responses=%v full_md5=%t oss=%t polls=%d api_wait_ms=%d put_ms=%d",
 		result, t.method, size, t.hasGCID, t.hasMD5, t.cid, t.offsets, t.sampleBytes, t.sampleTime.Milliseconds(),
 		t.responses, t.fullMD5, t.oss, t.polls, t.apiWait.Milliseconds(), time.Since(t.started).Milliseconds())
 }
