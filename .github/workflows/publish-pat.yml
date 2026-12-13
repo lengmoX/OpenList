@@ -1,0 +1,90 @@
+name: Publish OpenList PAT + GCID
+
+on:
+  push:
+    branches: [docker-pat]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: openlist-pat-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'lengmoX/OpenList' && github.ref == 'refs/heads/docker-pat'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      IMAGE: ghcr.io/lengmox/openlist
+      WEB_VERSION: v4.2.10
+      WEB_SHA256: 4e137046ef350ca847bff145824ed2ffe9948a05c39a6e269b80c69eb13fc636
+      DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: '1.27.4'
+      - name: Verify and embed the standard frontend
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/web.tar.gz" \
+            "https://github.com/OpenListTeam/OpenList-Frontend/releases/download/${WEB_VERSION}/openlist-frontend-dist-${WEB_VERSION}.tar.gz"
+          echo "$WEB_SHA256  $RUNNER_TEMP/web.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/web.tar.gz" -C public/dist
+          test -s public/dist/index.html
+      - name: Test drivers and range reads
+        run: go test -tags jsoniter ./drivers/pikpak/... ./drivers/guangyapan/... ./internal/stream/...
+      - name: Build static Linux binaries
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          conf=github.com/OpenListTeam/OpenList/v4/internal/conf
+          revision=${GITHUB_SHA:0:12}
+          flags="-s -w -X $conf.Version=pat-gcid-$revision -X $conf.GitCommit=$revision -X $conf.WebVersion=$WEB_VERSION -X $conf.BuiltAt=$(date -u +%FT%TZ)"
+          for arch in amd64 arm64; do
+            GOARCH=$arch go build -trimpath -tags jsoniter -ldflags "$flags" -o "build/linux/$arch/openlist" .
+          done
+          ./build/linux/amd64/openlist version
+          echo "REVISION=$revision" >> "$GITHUB_ENV"
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Sign in to Docker Hub if configured
+        if: env.DOCKERHUB_USERNAME != ''
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          username: ${{ env.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Publish multi-platform image
+        id: publish
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          file: Dockerfile.ci
+          platforms: linux/amd64,linux/arm64
+          push: true
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          tags: |
+            ${{ env.IMAGE }}:pat-gcid
+            ${{ env.IMAGE }}:sha-${{ env.REVISION }}
+            ${{ env.DOCKERHUB_USERNAME != '' && format('{0}/openlist:pat-gcid', env.DOCKERHUB_USERNAME) || '' }}
+            ${{ env.DOCKERHUB_USERNAME != '' && format('{0}/openlist:sha-{1}', env.DOCKERHUB_USERNAME, env.REVISION) || '' }}
+      - name: Verify published manifest
+        env:
+          DIGEST: ${{ steps.publish.outputs.digest }}
+        run: |
+          docker buildx imagetools inspect "$IMAGE@$DIGEST"
+          echo "Pinned image: \`$IMAGE@$DIGEST\`" >> "$GITHUB_STEP_SUMMARY"
