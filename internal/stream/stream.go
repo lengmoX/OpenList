@@ -7,13 +7,17 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/http"
+	"net/url"
 	"os"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	hcache "github.com/OpenListTeam/OpenList/v4/internal/hybrid_cache"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
+	"github.com/OpenListTeam/OpenList/v4/internal/net"
 	"github.com/OpenListTeam/OpenList/v4/pkg/buffer"
 	"github.com/OpenListTeam/OpenList/v4/pkg/http_range"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
@@ -231,6 +235,7 @@ type SeekableStream struct {
 	*FileStream
 	// should have one of belows to support rangeRead
 	rangeReader model.RangeReaderIF
+	httpLink    *model.Link // Direct URL only; custom readers may emulate ranges by discarding bytes.
 }
 
 // NewSeekableStream create a SeekableStream from FileStream and Link
@@ -266,9 +271,67 @@ func NewSeekableStream(fs *FileStream, link *model.Link) (*SeekableStream, error
 		}
 		fs.size = size
 		fs.Add(link)
-		return &SeekableStream{FileStream: fs, rangeReader: rr}, nil
+		ss := &SeekableStream{FileStream: fs, rangeReader: rr}
+		if link.RangeReader == nil {
+			ss.httpLink = link
+		}
+		return ss, nil
 	}
 	return nil, fmt.Errorf("illegal seekableStream")
+}
+
+// ReadRangeStrict fills p without moving the stream cursor or reading a prefix
+// to emulate a seek. Unlike RangeRead, it never falls back to sequential I/O.
+func ReadRangeStrict(ctx context.Context, file model.FileStreamer, off int64, p []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	size := file.GetSize()
+	r := http_range.Range{Start: off, Length: int64(len(p))}
+	if off < 0 || off > size || r.Length > size-off {
+		return http_range.ErrInvalid
+	}
+	if len(p) == 0 {
+		return nil
+	}
+	switch f := file.GetFile().(type) {
+	case *os.File, *bytes.Reader, *strings.Reader:
+		_, err := f.ReadAt(p, off)
+		return err
+	}
+	ss, ok := file.(*SeekableStream)
+	if !ok || ss.httpLink == nil {
+		return errors.ErrUnsupported
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ss.httpLink.URL, nil)
+	if err != nil {
+		return errors.New("invalid range request URL")
+	}
+	origin, _ := ctx.Value(conf.RequestHeaderKey).(http.Header)
+	req.Header = http_range.ApplyRangeToHttpHeader(r, net.ProcessHeader(origin, ss.httpLink.Header))
+	req.Header.Set("Accept-Encoding", "identity")
+	// Inspect status before reading any body, including unbounded error bodies.
+	resp, err := net.HttpClient().Do(req)
+	if err != nil {
+		// Signed source URLs must not appear in task errors.
+		var requestErr *url.Error
+		if errors.As(err, &requestErr) {
+			return requestErr.Err
+		}
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 && resp.StatusCode != http.StatusRequestedRangeNotSatisfiable {
+		return net.HttpStatusCodeError(resp.StatusCode)
+	}
+	encoding := resp.Header.Get("Content-Encoding")
+	if resp.StatusCode != http.StatusPartialContent || resp.Header.Get("Content-Range") != r.ContentRange(size) ||
+		(resp.ContentLength >= 0 && resp.ContentLength != r.Length) ||
+		(encoding != "" && !strings.EqualFold(encoding, "identity")) {
+		return errors.ErrUnsupported
+	}
+	_, err = io.ReadFull(&RateLimitReader{Ctx: ctx, Reader: resp.Body, Limiter: ServerDownloadLimit}, p)
+	return err
 }
 
 // 如果使用缓存或者rangeReader读取指定范围的数据，是线程安全的

@@ -53,12 +53,17 @@ func (d *GuangYaPan) postAPI(ctx context.Context, path string, body any, out any
 	if err := d.apiRateLimitWait(ctx, path); err != nil {
 		return err
 	}
-	resp, err := d.apiClient.R().
-		SetContext(ctx).
-		SetHeader("Authorization", "Bearer "+d.AccessToken).
-		SetBody(body).
-		SetResult(out).
-		Post(path)
+	post := func() (*resty.Response, error) {
+		req := d.apiClient.R().SetContext(ctx).
+			SetHeader("Authorization", "Bearer "+d.AccessToken).
+			SetBody(body).SetResult(out)
+		if path == uploadTokenPath || path == deleteUploadTaskPath {
+			// Resty otherwise retries transport errors, even after a committed POST.
+			req.AddRetryCondition(func(*resty.Response, error) bool { return false })
+		}
+		return req.Post(path)
+	}
+	resp, err := post()
 	if err != nil {
 		return err
 	}
@@ -69,12 +74,7 @@ func (d *GuangYaPan) postAPI(ctx context.Context, path string, body any, out any
 		if err := d.refreshToken(ctx); err != nil {
 			return err
 		}
-		resp, err = d.apiClient.R().
-			SetContext(ctx).
-			SetHeader("Authorization", "Bearer "+d.AccessToken).
-			SetBody(body).
-			SetResult(out).
-			Post(path)
+		resp, err = post()
 		if err != nil {
 			return err
 		}
@@ -133,55 +133,29 @@ func (d *GuangYaPan) waitTaskDone(ctx context.Context, taskID string) error {
 
 // --- Upload helpers ---
 
-// fileMD5 returns the MD5 of the file content, computing it from the stream when
-// the caller did not provide it (e.g. local uploads). The computed hash is used
-// to attempt instant upload (秒传) before falling back to the real OSS upload.
-// For force-stream uploads the whole file would have to be buffered just to hash
-// it, which defeats the purpose of streaming, so we skip 秒传 in that case.
-func (d *GuangYaPan) fileMD5(file model.FileStreamer, up driver.UpdateProgress) (string, error) {
-	if md5sum := file.GetHash().GetHash(utils.MD5); len(md5sum) == utils.MD5.Width {
-		return md5sum, nil
-	}
-	if file.IsForceStreamUpload() {
-		return "", nil
-	}
-	_, md5sum, err := streamPkg.CacheFullAndHash(file, &up, utils.MD5)
-	if err != nil {
-		return "", err
-	}
-	return md5sum, nil
-}
-
-func (d *GuangYaPan) getUploadToken(ctx context.Context, parentID, name string, size int64, md5sum string) (*uploadTokenData, int, error) {
+func (d *GuangYaPan) getUploadToken(ctx context.Context, parentID, name string, res uploadResource) (*uploadTokenData, error) {
 	var out uploadTokenResp
-	res := map[string]any{
-		"fileSize": size,
-	}
-	if md5sum != "" {
-		// 秒传：后端根据 md5 判断文件是否已存在，命中则返回 code 156 秒传完成。
-		res["md5"] = md5sum
-	}
-	err := d.postAPI(ctx, "/nd.bizuserres.s/v1/get_res_center_token", map[string]any{
+	err := d.postAPI(ctx, uploadTokenPath, map[string]any{
 		"capacity": 2,
 		"name":     name,
 		"parentId": parentID,
 		"res":      res,
 	}, &out)
 	if err != nil {
-		return nil, 0, err
+		return nil, uploadStateError{err}
 	}
 	msg := strings.TrimSpace(out.Msg)
-	if !isSuccessMsg(msg) && !isUploadAlreadyDone(msg) {
-		return nil, out.Code, fmt.Errorf("get upload token failed: %s", msg)
+	// GCID+CID requires code 156. Keep the legacy completion messages for MD5.
+	out.Data.AlreadyDone = out.Code == 156 || (res.GCID == "" && out.Code == 0 && isUploadAlreadyDone(msg))
+	if !out.Data.AlreadyDone && (out.Code != 0 || !isSuccessMsg(msg)) {
+		return nil, uploadStateError{fmt.Errorf("get upload token failed: code=%d msg=%s", out.Code, msg)}
 	}
+	out.Data.TaskID = strings.TrimSpace(out.Data.TaskID)
 	if out.Data.TaskID == "" {
-		return nil, out.Code, errors.New("get upload token failed: empty task id")
+		return nil, uploadStateError{errors.New("get upload token failed: empty task id")}
 	}
-	// When the backend reports the file is already uploaded/instant-uploaded,
-	// it returns a valid TaskID without OSS credentials.
-	// Mark it so the caller can skip the real upload and just wait for the task.
-	if out.Code == 156 || isUploadAlreadyDone(msg) {
-		out.Data.AlreadyDone = true
+	if out.Data.AlreadyDone {
+		return &out.Data, nil
 	}
 	if out.Data.AccessKeyID == "" {
 		out.Data.AccessKeyID = out.Data.Creds.AccessKeyID
@@ -210,7 +184,11 @@ func (d *GuangYaPan) getUploadToken(ctx context.Context, parentID, name string, 
 			out.Data.EndPoint = "https://" + strings.TrimSpace(out.Data.EndPoint)
 		}
 	}
-	return &out.Data, out.Code, nil
+	// A miss must be a usable OSS task, not an ambiguous API response.
+	if out.Data.ObjectPath == "" || out.Data.BucketName == "" || out.Data.EndPoint == "" || out.Data.AccessKeyID == "" || out.Data.SecretAccessKey == "" {
+		return nil, uploadStateError{errors.New("upload token is incomplete")}
+	}
+	return &out.Data, nil
 }
 
 func (d *GuangYaPan) waitUploadTaskInfo(ctx context.Context, taskID string) error {
@@ -223,18 +201,20 @@ func (d *GuangYaPan) waitUploadTaskInfo(ctx context.Context, taskID string) erro
 		if err := d.postAPI(ctx, "/nd.bizuserres.s/v1/file/get_info_by_task_id", map[string]any{
 			"taskId": taskID,
 		}, &out); err != nil {
-			return err
-		}
-		if out.Data.FileID != "" {
-			return nil
+			return uploadStateError{err}
 		}
 		switch out.Code {
-		case 145, 146, 147, 155, 163, 0:
+		case 0, 156:
+			if out.Code == 0 && !isSuccessMsg(out.Msg) && !isUploadAlreadyDone(out.Msg) {
+				return uploadStateError{fmt.Errorf("upload task failed: %s", strings.TrimSpace(out.Msg))}
+			}
+			if strings.TrimSpace(out.Data.FileID) != "" {
+				return nil
+			}
+		case 145, 146, 147, 155, 163:
 			// uploading/verifying/processing
 		default:
-			if strings.TrimSpace(out.Msg) != "" {
-				return fmt.Errorf("upload task failed: code=%d msg=%s", out.Code, strings.TrimSpace(out.Msg))
-			}
+			return uploadStateError{fmt.Errorf("upload task failed: code=%d msg=%s", out.Code, strings.TrimSpace(out.Msg))}
 		}
 		if i == maxTry-1 {
 			break
@@ -245,12 +225,12 @@ func (d *GuangYaPan) waitUploadTaskInfo(ctx context.Context, taskID string) erro
 		case <-time.After(interval):
 		}
 	}
-	return fmt.Errorf("upload task %s timeout", taskID)
+	return uploadStateError{fmt.Errorf("upload task %s timeout", taskID)}
 }
 
 func (d *GuangYaPan) multipartUploadToOSS(ctx context.Context, bucket *oss.Bucket, objectPath string, file model.FileStreamer, up driver.UpdateProgress) error {
 	partSize := calcUploadPartSize(file.GetSize())
-	imur, err := bucket.InitiateMultipartUpload(objectPath, oss.Sequential())
+	imur, err := bucket.InitiateMultipartUpload(objectPath, oss.Sequential(), oss.WithContext(ctx))
 	if err != nil {
 		return err
 	}
@@ -286,7 +266,7 @@ func (d *GuangYaPan) multipartUploadToOSS(ctx context.Context, bucket *oss.Bucke
 		err = retry.Do(func() error {
 			rd.Seek(0, io.SeekStart)
 			var uploadErr error
-			part, uploadErr = bucket.UploadPart(imur, driver.NewLimitedUploadStream(ctx, rd), length, i+1)
+			part, uploadErr = bucket.UploadPart(imur, driver.NewLimitedUploadStream(ctx, rd), length, i+1, oss.WithContext(ctx))
 			return uploadErr
 		},
 			retry.Context(ctx),
@@ -304,8 +284,11 @@ func (d *GuangYaPan) multipartUploadToOSS(ctx context.Context, bucket *oss.Bucke
 		}
 	}
 
-	_, err = bucket.CompleteMultipartUpload(imur, parts)
-	return err
+	_, err = bucket.CompleteMultipartUpload(imur, parts, oss.WithContext(ctx))
+	if err != nil {
+		return uploadStateError{err}
+	}
+	return nil
 }
 
 // --- Normalization helpers ---

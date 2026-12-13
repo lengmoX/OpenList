@@ -396,32 +396,19 @@ func (d *GuangYaPan) Put(ctx context.Context, dstDir model.Obj, file model.FileS
 	}
 
 	parentID := dstDir.GetID()
-
-	// 优先秒传：先计算文件 MD5，后端命中相同文件时直接秒传完成，无需真实上传。
-	md5sum, err := d.fileMD5(file, up)
+	if up == nil {
+		up = func(float64) {}
+	}
+	token, err := d.prepareUpload(ctx, parentID, name, file, &up)
 	if err != nil {
 		return nil, err
 	}
-
-	token, code, err := d.getUploadToken(ctx, parentID, name, file.GetSize(), md5sum)
-	if err != nil {
-		return nil, err
-	}
-	taskID := strings.TrimSpace(token.TaskID)
-	// code == 156 (instant upload) or AlreadyDone mean the backend has already
-	// finished/imported the file; there is no OSS upload to perform.
-	if code == 156 || token.AlreadyDone {
-		if taskID == "" {
-			return nil, errors.New("instant upload returns empty task id")
-		}
-		if err := d.waitUploadTaskInfo(ctx, taskID); err != nil {
+	if token.AlreadyDone {
+		if err := d.waitUploadTaskInfo(ctx, token.TaskID); err != nil {
 			return nil, err
 		}
+		up(100)
 		return nil, nil
-	}
-
-	if token.ObjectPath == "" || token.BucketName == "" || token.EndPoint == "" || token.AccessKeyID == "" || token.SecretAccessKey == "" {
-		return nil, errors.New("upload token is incomplete")
 	}
 
 	ossEndpoint := normalizeOSSEndpoint(token.EndPoint, token.BucketName)
@@ -435,8 +422,8 @@ func (d *GuangYaPan) Put(ctx context.Context, dstDir model.Obj, file model.FileS
 	}
 
 	if file.GetSize() == 0 {
-		if err := bucket.PutObject(token.ObjectPath, strings.NewReader("")); err != nil {
-			return nil, err
+		if err := bucket.PutObject(token.ObjectPath, strings.NewReader(""), oss.WithContext(ctx)); err != nil {
+			return nil, uploadStateError{err}
 		}
 	} else {
 		if err := d.multipartUploadToOSS(ctx, bucket, token.ObjectPath, file, up); err != nil {
@@ -444,13 +431,7 @@ func (d *GuangYaPan) Put(ctx context.Context, dstDir model.Obj, file model.FileS
 		}
 	}
 
-	if taskID == "" {
-		return nil, nil
-	}
-	if err := d.waitUploadTaskInfo(ctx, taskID); err != nil {
-		return nil, err
-	}
-	return nil, nil
+	return nil, d.waitUploadTaskInfo(ctx, token.TaskID)
 }
 
 func (d *GuangYaPan) GetDetails(ctx context.Context) (*model.StorageDetails, error) {
