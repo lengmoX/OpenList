@@ -27,6 +27,12 @@ type PikPak struct {
 	AccessToken  string
 }
 
+// Storage lifecycle logs format the driver with %+v. Both Storage.Addition
+// and the decoded Addition can contain credentials.
+func (d *PikPak) String() string {
+	return fmt.Sprintf("PikPak(id=%d)", d.ID)
+}
+
 func (d *PikPak) Config() driver.Config {
 	return config
 }
@@ -36,6 +42,24 @@ func (d *PikPak) GetAddition() driver.Additional {
 }
 
 func (d *PikPak) Init(ctx context.Context) (err error) {
+	if d.PersonalAccessToken != "" {
+		// Validate read access without initializing or refreshing an account session.
+		token := strings.TrimSpace(d.PersonalAccessToken)
+		if token == "" || strings.ContainsAny(token, " \t\r\n") {
+			return fmt.Errorf("pikpak: enter the personal access token without the Bearer prefix")
+		}
+		d.PersonalAccessToken = token
+		var probe struct {
+			Kind string `json:"kind"`
+		}
+		_, err = d.request("https://api-drive.mypikpak.net/drive/v1/files", http.MethodGet, func(req *resty.Request) {
+			req.SetContext(ctx).SetQueryParam("parent_id", d.RootFolderID).SetQueryParam("limit", "1")
+		}, &probe)
+		if err == nil && probe.Kind != "drive#fileList" {
+			return fmt.Errorf("pikpak: unexpected file list response during personal access token validation")
+		}
+		return err
+	}
 	if d.Common == nil {
 		d.Common = &Common{
 			client:       base.NewRestyClient(),

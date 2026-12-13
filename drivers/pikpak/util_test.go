@@ -14,6 +14,8 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/db"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
+	"github.com/OpenListTeam/OpenList/v4/internal/op"
+	hash_extend "github.com/OpenListTeam/OpenList/v4/pkg/utils/hash"
 	"github.com/glebarez/sqlite"
 	"github.com/go-resty/resty/v2"
 	"gorm.io/gorm"
@@ -276,6 +278,11 @@ func (m *pikpakMock) serve(w http.ResponseWriter, r *http.Request) {
 	case strings.HasSuffix(r.URL.Path, "/v1/auth/token"):
 		status = m.tokenStatus
 		payload = m.tokenBody
+	case r.URL.Path == pathFiles+"/sample":
+		if r.URL.Query().Get("usage") != "FETCH" {
+			m.t.Error("expected original file link")
+		}
+		payload = map[string]any{"web_content_link": "https://download.invalid/sample"}
 	case strings.HasSuffix(r.URL.Path, "/drive/v1/files"):
 		m.driveHits++
 		if m.driveHits == 1 {
@@ -716,5 +723,121 @@ func TestSkipVerificationControlsVerificationURL(t *testing.T) {
 	}
 	if d2.AccessToken != "at-new" {
 		t.Errorf("AccessToken = %q after skipped verification, want %q", d2.AccessToken, "at-new")
+	}
+}
+
+func TestPersonalAccessTokenListAndLink(t *testing.T) {
+	m := newPikpakMock(t)
+	defer m.close()
+	defer installMockClient(m)()
+	const gcid = "0123456789ABCDEF0123456789ABCDEF01234567"
+	m.driveFirstBody = map[string]any{"kind": "drive#fileList", "files": []any{}}
+	m.driveBody = map[string]any{"files": []any{map[string]any{
+		"id": "sample", "kind": "drive#file", "size": "10248884", "hash": gcid,
+	}}}
+	d := &PikPak{}
+	d.Storage.Addition = `{"personal_access_token":" test-pat ","disable_media_link":true}`
+	if err := json.Unmarshal([]byte(d.Storage.Addition), d.GetAddition()); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Init(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprintf("%+v", d); strings.Contains(got, "test-pat") {
+		t.Fatal("storage debug output exposed the personal access token")
+	}
+	files, err := d.List(t.Context(), &model.Object{}, model.ListArgs{})
+	if err != nil || len(files) != 1 || files[0].GetHash().GetHash(hash_extend.GCID) != gcid {
+		t.Fatalf("expected one file with the original GCID, err=%v", err)
+	}
+	link, err := d.Link(t.Context(), files[0], model.LinkArgs{})
+	if err != nil || link.URL != "https://download.invalid/sample" || link.Header.Get("Authorization") != "" {
+		t.Fatalf("expected a download link without API credentials, err=%v", err)
+	}
+	for _, path := range []string{pathFiles, pathFiles + "/sample"} {
+		h := m.last(path).headers
+		if h.Get("Authorization") != "Bearer test-pat" || h.Values("X-Device-ID") != nil || h.Values("X-Captcha-Token") != nil {
+			t.Errorf("unexpected authentication headers on %s", path)
+		}
+	}
+	if m.count(pathFiles) != 2 || m.count(pathToken)+m.count(pathSignin)+m.count(pathCaptchaInit) != 0 {
+		t.Fatal("expected a list probe and a list request without account authentication")
+	}
+}
+
+func TestPersonalAccessTokenNeverFallsBack(t *testing.T) {
+	for _, tc := range []struct {
+		status, code int
+		want         string
+	}{
+		{401, 0, "invalid or expired"}, {403, 0, "permissions"},
+		{400, 4122, "invalid or expired"}, {400, 4121, "invalid or expired"},
+		{400, 16, "invalid or expired"}, {400, 9, "code 9"},
+		{429, 10, "HTTP 429"}, {200, 4122, "invalid or expired"},
+	} {
+		t.Run(fmt.Sprintf("%d-%d", tc.status, tc.code), func(t *testing.T) {
+			m := newPikpakMock(t)
+			defer m.close()
+			defer installMockClient(m)()
+			d, _ := newTestDriver(t)
+			d.PersonalAccessToken = "test-pat"
+			d.AccessToken, d.RefreshToken, d.Addition.RefreshToken = "old-access", "old-refresh", "old-refresh"
+			m.driveFirstStatus = tc.status
+			m.driveFirstBody = map[string]any{"error_code": tc.code, "error_description": "private detail"}
+			err := d.Init(t.Context())
+			if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "private detail") {
+				t.Fatalf("expected sanitized %q error, got %v", tc.want, err)
+			}
+			if m.count(pathFiles) != 1 || m.last(pathFiles).headers.Get("Authorization") != "Bearer test-pat" ||
+				m.count(pathToken)+m.count(pathSignin)+m.count(pathCaptchaInit) != 0 {
+				t.Fatal("PAT must take precedence without any account recovery or retries")
+			}
+		})
+	}
+}
+
+func TestPersonalAccessTokenReplacedOrCleared(t *testing.T) {
+	m := newPikpakMock(t)
+	defer m.close()
+	defer installMockClient(m)()
+	m.driveFirstBody = map[string]any{"kind": "drive#fileList", "files": []any{}}
+	m.driveBody = m.driveFirstBody
+	d, _ := newTestDriver(t)
+	d.Addition.RefreshToken = "old-refresh"
+	for _, pat := range []string{"test-a", "test-b"} {
+		d.PersonalAccessToken = pat
+		if err := d.Init(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if m.last(pathFiles).headers.Get("Authorization") != "Bearer "+pat || m.count(pathToken) != 0 {
+			t.Fatal("expected only the configured personal access token")
+		}
+	}
+	d.PersonalAccessToken = ""
+	if err := d.Init(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if m.count(pathToken) != 1 || d.AccessToken != "at-2" {
+		t.Fatal("clearing the PAT must restore the existing refresh flow")
+	}
+}
+
+func TestPersonalAccessTokenSettings(t *testing.T) {
+	fields := map[string]bool{"username": false, "password": false, "personal_access_token": false}
+	for _, item := range op.GetDriverInfoMap()["PikPak"].Additional {
+		if _, ok := fields[item.Name]; ok {
+			fields[item.Name] = !item.Required
+		}
+	}
+	for name, optional := range fields {
+		if !optional {
+			t.Errorf("expected optional field %s", name)
+		}
+	}
+	for _, invalid := range []string{"  ", "Bearer test-pat", "test\npat"} {
+		d := &PikPak{Addition: Addition{PersonalAccessToken: invalid}}
+		if err := d.Init(t.Context()); err == nil || strings.Contains(err.Error(), "test-pat") {
+			t.Fatal("expected a sanitized configuration error")
+		}
 	}
 }

@@ -181,14 +181,21 @@ func (d *PikPak) refreshToken(refreshToken string) error {
 
 func (d *PikPak) request(url string, method string, callback base.ReqCallback, resp interface{}) ([]byte, error) {
 	req := base.RestyClient.R()
-	req.SetHeaders(map[string]string{
-		//"Authorization":   "Bearer " + d.AccessToken,
-		"User-Agent":      d.GetUserAgent(),
-		"X-Device-ID":     d.GetDeviceID(),
-		"X-Captcha-Token": d.GetCaptchaToken(),
-	})
-	if d.AccessToken != "" {
-		req.SetHeader("Authorization", "Bearer "+d.AccessToken)
+	pat := d.PersonalAccessToken
+	if pat != "" {
+		if !strings.HasPrefix(url, "https://api-drive.mypikpak.net/drive/") && !strings.HasPrefix(url, "https://api-drive.mypikpak.com/drive/") {
+			return nil, errors.New("pikpak: personal access tokens are only for the Drive API")
+		}
+		req.SetAuthToken(pat)
+	} else {
+		req.SetHeaders(map[string]string{
+			"User-Agent":      d.GetUserAgent(),
+			"X-Device-ID":     d.GetDeviceID(),
+			"X-Captcha-Token": d.GetCaptchaToken(),
+		})
+		if d.AccessToken != "" {
+			req.SetHeader("Authorization", "Bearer "+d.AccessToken)
+		}
 	}
 
 	if callback != nil {
@@ -202,6 +209,29 @@ func (d *PikPak) request(url string, method string, callback base.ReqCallback, r
 	res, err := req.Execute(method, url)
 	if err != nil {
 		return nil, err
+	}
+
+	// A PAT's permissions must never be expanded by falling back to account login.
+	if pat != "" {
+		if res.IsSuccess() {
+			// Resty only decodes SetError for HTTP errors.
+			if bytes.Contains(res.Body(), []byte(`"error`)) {
+				if err := jsoniter.Unmarshal(res.Body(), &e); err != nil {
+					return nil, errors.New("pikpak: invalid Drive response")
+				}
+			}
+			if !e.IsError() {
+				return res.Body(), nil
+			}
+		}
+		switch {
+		case res.StatusCode() == http.StatusUnauthorized || e.ErrorCode == 4122 || e.ErrorCode == 4121 || e.ErrorCode == 16:
+			return nil, errors.New("pikpak: invalid or expired personal access token; replace it in storage settings")
+		case res.StatusCode() == http.StatusForbidden:
+			return nil, errors.New("pikpak: access denied; check personal access token permissions")
+		default:
+			return nil, fmt.Errorf("pikpak: Drive request failed (HTTP %d, code %d)", res.StatusCode(), e.ErrorCode)
+		}
 	}
 
 	switch e.ErrorCode {
