@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"strings"
 	"time"
 
@@ -52,6 +54,78 @@ func validHex(s string, width int) string {
 	return s
 }
 
+var errCIDRetriesExhausted = errors.New("CID sample retries exhausted")
+
+// Retry interrupted remote reads, not HTTP status errors or task cancellation.
+func interruptedSample(err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var op *net.OpError
+	var networkError net.Error
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		(errors.As(err, &op) && op.Op == "read") ||
+		(errors.As(err, &networkError) && networkError.Timeout())
+}
+
+type cidSampler struct {
+	file         model.FileStreamer
+	refreshTried bool
+}
+
+func (s *cidSampler) read(ctx context.Context, off int64, buf []byte) error {
+	delays := [...]time.Duration{300 * time.Millisecond, 800 * time.Millisecond}
+	trace := uploadTraceFrom(ctx)
+	for attempt := 0; ; {
+		err := stream.ReadRangeStrict(ctx, s.file, off, buf)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err == nil || s.file.GetFile() != nil || !interruptedSample(err) {
+			return err
+		}
+		// One reissue per file, not per sample. Keep both delayed retries
+		// available even if the source issues the same URL again.
+		if !s.refreshTried {
+			s.refreshTried = true
+			changed, refreshErr := stream.RefreshSourceURL(ctx, s.file)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if trace != nil {
+				switch {
+				case errors.Is(refreshErr, errors.ErrUnsupported):
+					trace.linkRefresh = "unsupported"
+				case refreshErr != nil:
+					trace.linkRefresh = "failed"
+				case changed:
+					trace.linkRefresh = "changed"
+				default:
+					trace.linkRefresh = "same"
+				}
+			}
+			if refreshErr == nil {
+				if trace != nil {
+					trace.sampleRetries++
+				}
+				continue
+			}
+		}
+		if attempt == len(delays) {
+			return fmt.Errorf("%w: %w", errCIDRetriesExhausted, err)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delays[attempt]):
+		}
+		attempt++
+		if trace != nil {
+			trace.sampleRetries++
+		}
+	}
+}
+
 func fileCID(ctx context.Context, file model.FileStreamer) (string, error) {
 	trace := uploadTraceFrom(ctx)
 	// HashInfo uses pointer keys. CID is optional and is not a whole-file SHA1
@@ -81,15 +155,19 @@ func fileCID(ctx context.Context, file model.FileStreamer) (string, error) {
 		defer func() { trace.sampleTime = time.Since(start) }()
 		trace.cid = "sampled"
 	}
-	for _, off := range offsets {
-		if err := stream.ReadRangeStrict(ctx, file, off, buf); err != nil {
+	sampler := cidSampler{file: file}
+	for i, off := range offsets {
+		if err := sampler.read(ctx, off, buf); err != nil {
 			if trace != nil {
 				trace.cid = "read_error"
-				if errors.Is(err, errors.ErrUnsupported) {
+				switch {
+				case errors.Is(err, errors.ErrUnsupported):
 					trace.cid = "unsupported"
+				case errors.Is(err, errCIDRetriesExhausted):
+					trace.cid = "retries_exhausted"
 				}
 			}
-			return "", err
+			return "", fmt.Errorf("CID sample %d/%d (offset=%d length=%d): %w", i+1, len(offsets), off, length, err)
 		}
 		if trace != nil && length > 0 {
 			trace.offsets = append(trace.offsets, off)
@@ -139,7 +217,10 @@ func (d *GuangYaPan) prepareUpload(ctx context.Context, parentID, name string, f
 	var cid string
 	if gcid != "" {
 		cid, err = fileCID(ctx, file)
-		if err != nil && !errors.Is(err, errors.ErrUnsupported) {
+		if errors.Is(err, errCIDRetriesExhausted) {
+			stream.EnableFullGETFallback(file)
+		}
+		if err != nil && !errors.Is(err, errors.ErrUnsupported) && !errors.Is(err, errCIDRetriesExhausted) {
 			if md5Token != nil && ctx.Err() == nil {
 				err = errors.Join(err, d.discardUploadTask(ctx, md5Token.TaskID))
 			}
@@ -174,7 +255,7 @@ func (d *GuangYaPan) prepareUpload(ctx context.Context, parentID, name string, f
 		}
 		_, md5sum, err = stream.CacheFullAndHash(file, up, utils.MD5)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("cache source for MD5: %w", err)
 		}
 	}
 	return d.getUploadToken(ctx, parentID, name, uploadResource{Size: size, MD5: md5sum})
@@ -191,6 +272,8 @@ type uploadTrace struct {
 	offsets                 []int64
 	sampleBytes             int64 // Completed ranges only, not wire traffic.
 	sampleTime, apiWait     time.Duration
+	sampleRetries           int
+	linkRefresh             string
 	responses               []string
 	polls                   int
 	fullMD5, oss, confirmed bool
@@ -211,7 +294,10 @@ func (t *uploadTrace) log(ctx context.Context, size int64) {
 	case ctx.Err() != nil:
 		result = "canceled"
 	}
-	log.Debugf("[GuangYaPan] upload result=%s method=%s size=%d source_gcid=%t source_md5=%t cid=%s offsets=%v sample_bytes=%d sample_ms=%d responses=%v full_md5=%t oss=%t polls=%d api_wait_ms=%d put_ms=%d",
-		result, t.method, size, t.hasGCID, t.hasMD5, t.cid, t.offsets, t.sampleBytes, t.sampleTime.Milliseconds(),
+	if t.linkRefresh == "" {
+		t.linkRefresh = "unused"
+	}
+	log.Debugf("[GuangYaPan] upload result=%s method=%s size=%d source_gcid=%t source_md5=%t cid=%s offsets=%v sample_bytes=%d sample_ms=%d sample_retries=%d link_refresh=%s responses=%v full_md5=%t oss=%t polls=%d api_wait_ms=%d put_ms=%d",
+		result, t.method, size, t.hasGCID, t.hasMD5, t.cid, t.offsets, t.sampleBytes, t.sampleTime.Milliseconds(), t.sampleRetries, t.linkRefresh,
 		t.responses, t.fullMD5, t.oss, t.polls, t.apiWait.Milliseconds(), time.Since(t.started).Milliseconds())
 }

@@ -21,6 +21,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/pkg/buffer"
 	"github.com/OpenListTeam/OpenList/v4/pkg/http_range"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
+	log "github.com/sirupsen/logrus"
 	"go4.org/readerutil"
 )
 
@@ -234,8 +235,9 @@ var _ model.FileStreamer = (*FileStream)(nil)
 type SeekableStream struct {
 	*FileStream
 	// should have one of belows to support rangeRead
-	rangeReader model.RangeReaderIF
-	httpLink    *model.Link // Direct URL only; custom readers may emulate ranges by discarding bytes.
+	rangeReader  model.RangeReaderIF
+	httpLink     *model.Link // Direct URL only; custom readers may emulate ranges by discarding bytes.
+	retryFullGET bool
 }
 
 // NewSeekableStream create a SeekableStream from FileStream and Link
@@ -303,21 +305,8 @@ func ReadRangeStrict(ctx context.Context, file model.FileStreamer, off int64, p 
 	if !ok || ss.httpLink == nil {
 		return errors.ErrUnsupported
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ss.httpLink.URL, nil)
+	resp, err := ss.requestSource(ctx, r)
 	if err != nil {
-		return errors.New("invalid range request URL")
-	}
-	origin, _ := ctx.Value(conf.RequestHeaderKey).(http.Header)
-	req.Header = http_range.ApplyRangeToHttpHeader(r, net.ProcessHeader(origin, ss.httpLink.Header))
-	req.Header.Set("Accept-Encoding", "identity")
-	// Inspect status before reading any body, including unbounded error bodies.
-	resp, err := net.HttpClient().Do(req)
-	if err != nil {
-		// Signed source URLs must not appear in task errors.
-		var requestErr *url.Error
-		if errors.As(err, &requestErr) {
-			return requestErr.Err
-		}
 		return err
 	}
 	defer resp.Body.Close()
@@ -330,8 +319,95 @@ func ReadRangeStrict(ctx context.Context, file model.FileStreamer, off int64, p 
 		(encoding != "" && !strings.EqualFold(encoding, "identity")) {
 		return errors.ErrUnsupported
 	}
-	_, err = io.ReadFull(&RateLimitReader{Ctx: ctx, Reader: resp.Body, Limiter: ServerDownloadLimit}, p)
+	n, err := io.ReadFull(&RateLimitReader{Ctx: ctx, Reader: resp.Body, Limiter: ServerDownloadLimit}, p)
+	if err != nil {
+		log.Debugf("[stream] strict range interrupted status=%d offset=%d expected=%d received=%d", resp.StatusCode, off, len(p), n)
+	}
 	return err
+}
+
+func (ss *SeekableStream) requestSource(ctx context.Context, r http_range.Range) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ss.httpLink.URL, nil)
+	if err != nil {
+		return nil, errors.New("invalid source request URL")
+	}
+	origin, _ := ctx.Value(conf.RequestHeaderKey).(http.Header)
+	req.Header = http_range.ApplyRangeToHttpHeader(r, net.ProcessHeader(origin, ss.httpLink.Header))
+	req.Header.Set("Accept-Encoding", "identity")
+	resp, err := net.HttpClient().Do(req)
+	if err != nil {
+		// Never include signed URLs in diagnostics or returned errors.
+		var requestErr *url.Error
+		if errors.As(err, &requestErr) {
+			err = requestErr.Err
+		}
+		log.Debugf("[stream] source request failed before headers offset=%d length=%d error_type=%T", r.Start, r.Length, err)
+		return nil, err
+	}
+	return resp, nil
+}
+
+// RefreshSourceURL replaces both readers of an unopened direct stream, not the
+// cached link shared with other transfers. The bool reports a URL change.
+func RefreshSourceURL(ctx context.Context, file model.FileStreamer) (bool, error) {
+	ss, ok := file.(*SeekableStream)
+	if !ok || ss.Reader != nil || ss.httpLink == nil || ss.httpLink.RefreshURL == nil {
+		return false, errors.ErrUnsupported
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	old := ss.httpLink
+	raw, err := old.RefreshURL(ctx)
+	if err != nil {
+		return false, err
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil {
+		return false, errors.New("invalid refreshed source URL")
+	}
+	if raw == old.URL {
+		return false, nil
+	}
+	fresh := &model.Link{URL: raw, Header: old.Header.Clone(), Concurrency: old.Concurrency, PartSize: old.PartSize, ContentLength: old.ContentLength}
+	rr, err := GetRangeReaderFromLink(ss.GetSize(), fresh)
+	if err != nil {
+		return false, err
+	}
+	ss.httpLink, ss.rangeReader = fresh, rr
+	return true, nil
+}
+
+// EnableFullGETFallback opts a fresh direct HTTP stream into one retry without
+// Range if even the full-file range ends before the first byte.
+func EnableFullGETFallback(file model.FileStreamer) {
+	ss, ok := file.(*SeekableStream)
+	if ok && ss.Reader == nil && ss.httpLink != nil && ss.httpLink.Concurrency == 0 && ss.httpLink.PartSize == 0 {
+		ss.retryFullGET = true
+	}
+}
+
+func (ss *SeekableStream) fullGET(ctx context.Context) (io.ReadCloser, error) {
+	resp, err := ss.requestSource(ctx, http_range.Range{Length: -1})
+	if err != nil {
+		return nil, err
+	}
+	log.Debugf("[stream] full GET retry without Range status=%d length=%d expected=%d", resp.StatusCode, resp.ContentLength, ss.GetSize())
+	switch resp.StatusCode {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests:
+		resp.Body.Close()
+		return nil, net.HttpStatusCodeError(resp.StatusCode)
+	}
+	encoding := resp.Header.Get("Content-Encoding")
+	if resp.StatusCode != http.StatusOK || resp.ContentLength != ss.GetSize() || resp.Header.Get("Content-Range") != "" ||
+		(encoding != "" && !strings.EqualFold(encoding, "identity")) {
+		resp.Body.Close()
+		return nil, errors.New("invalid full GET response")
+	}
+	return &RateLimitReader{Ctx: ctx, Reader: resp.Body, Limiter: ServerDownloadLimit}, nil
 }
 
 // 如果使用缓存或者rangeReader读取指定范围的数据，是线程安全的
@@ -362,7 +438,11 @@ func (ss *SeekableStream) generateReader() error {
 		if ss.rangeReader == nil {
 			return fmt.Errorf("illegal seekableStream")
 		}
-		rc, err := NewResumableReader(ss.Ctx, ss.rangeReader, ss.GetSize())
+		var fullGET func(context.Context) (io.ReadCloser, error)
+		if ss.retryFullGET {
+			fullGET = ss.fullGET
+		}
+		rc, err := newResumableReader(ss.Ctx, ss.rangeReader, ss.GetSize(), fullGET)
 		if err != nil {
 			return err
 		}

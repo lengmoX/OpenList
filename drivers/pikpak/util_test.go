@@ -283,6 +283,9 @@ func (m *pikpakMock) serve(w http.ResponseWriter, r *http.Request) {
 			m.t.Error("expected original file link")
 		}
 		payload = map[string]any{"web_content_link": "https://download.invalid/sample"}
+		if len(m.calls[r.URL.Path]) > 1 {
+			payload = m.driveBody
+		}
 	case strings.HasSuffix(r.URL.Path, "/drive/v1/files"):
 		m.driveHits++
 		if m.driveHits == 1 {
@@ -753,6 +756,21 @@ func TestPersonalAccessTokenListAndLink(t *testing.T) {
 	link, err := d.Link(t.Context(), files[0], model.LinkArgs{})
 	if err != nil || link.URL != "https://download.invalid/sample" || link.Header.Get("Authorization") != "" {
 		t.Fatalf("expected a download link without API credentials, err=%v", err)
+	}
+	if link.RefreshURL == nil || m.count(pathFiles+"/sample") != 1 {
+		t.Fatal("expected lazy URL refresh")
+	}
+	m.mu.Lock()
+	m.driveBody = map[string]any{"id": "sample", "size": "10248884", "hash": strings.ToLower(gcid), "web_content_link": "https://download.invalid/fresh"}
+	m.mu.Unlock()
+	if fresh, err := link.RefreshURL(t.Context()); err != nil || fresh != "https://download.invalid/fresh" || m.count(pathFiles+"/sample") != 2 {
+		t.Fatalf("expected another Drive file request, err=%v", err)
+	}
+	m.mu.Lock()
+	m.driveBody = map[string]any{"hash": strings.Repeat("A", 40), "web_content_link": "https://download.invalid/other"}
+	m.mu.Unlock()
+	if fresh, err := link.RefreshURL(t.Context()); err == nil || fresh != "" {
+		t.Fatal("accepted a different GCID")
 	}
 	for _, path := range []string{pathFiles, pathFiles + "/sample"} {
 		h := m.last(path).headers

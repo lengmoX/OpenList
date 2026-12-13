@@ -2,10 +2,12 @@ package stream
 
 import (
 	"context"
+	"errors"
 	"io"
 	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
+	"github.com/OpenListTeam/OpenList/v4/internal/net"
 	"github.com/OpenListTeam/OpenList/v4/pkg/http_range"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	log "github.com/sirupsen/logrus"
@@ -19,6 +21,10 @@ const (
 // NewResumableReader opens a full stream and resumes interrupted reads up to size.
 // Non-positive sizes use the original stream without resuming or limiting it.
 func NewResumableReader(ctx context.Context, rr model.RangeReaderIF, size int64) (io.ReadCloser, error) {
+	return newResumableReader(ctx, rr, size, nil)
+}
+
+func newResumableReader(ctx context.Context, rr model.RangeReaderIF, size int64, fullGET func(context.Context) (io.ReadCloser, error)) (io.ReadCloser, error) {
 	rc, err := rr.RangeRead(ctx, http_range.Range{Length: -1})
 	if err != nil {
 		return nil, err
@@ -26,16 +32,17 @@ func NewResumableReader(ctx context.Context, rr model.RangeReaderIF, size int64)
 	if size <= 0 {
 		return rc, nil
 	}
-	r := &resumableReader{ctx: ctx, rr: rr, rc: rc}
+	r := &resumableReader{ctx: ctx, rr: rr, rc: rc, fullGET: fullGET}
 	return utils.NewLimitReadCloser(r, r.Close, size), nil
 }
 
 type resumableReader struct {
-	ctx    context.Context
-	rr     model.RangeReaderIF
-	rc     io.ReadCloser
-	offset int64
-	err    error
+	ctx     context.Context
+	rr      model.RangeReaderIF
+	rc      io.ReadCloser
+	offset  int64
+	err     error
+	fullGET func(context.Context) (io.ReadCloser, error)
 }
 
 func (r *resumableReader) Read(p []byte) (int, error) {
@@ -58,7 +65,18 @@ func (r *resumableReader) Read(p []byte) (int, error) {
 				return 0, r.ctx.Err()
 			case <-time.After(time.Duration(attempts) * resumeBackoff):
 			}
-			r.rc, r.err = r.rr.RangeRead(r.ctx, http_range.Range{Start: r.offset, Length: -1})
+			// Spend at most one existing retry on a plain GET. Never restart a
+			// partially consumed file or append duplicate bytes after a resume.
+			if r.fullGET != nil && r.offset == 0 && (errors.Is(r.err, io.EOF) || errors.Is(r.err, io.ErrUnexpectedEOF)) {
+				r.rc, r.err = r.fullGET(r.ctx)
+				r.fullGET = nil
+				var status net.HttpStatusCodeError
+				if errors.As(r.err, &status) {
+					return 0, r.err
+				}
+			} else {
+				r.rc, r.err = r.rr.RangeRead(r.ctx, http_range.Range{Start: r.offset, Length: -1})
+			}
 			if r.err != nil {
 				continue
 			}

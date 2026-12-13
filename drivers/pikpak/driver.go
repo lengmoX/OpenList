@@ -152,17 +152,46 @@ func (d *PikPak) List(ctx context.Context, dir model.Obj, args model.ListArgs) (
 }
 
 func (d *PikPak) Link(ctx context.Context, file model.Obj, args model.LinkArgs) (*model.Link, error) {
+	id := file.GetID()
+	resp, err := d.downloadFileInfo(ctx, id, !d.DisableMediaLink)
+	if err != nil {
+		return nil, err
+	}
+	if !d.DisableMediaLink && len(resp.Medias) > 0 && resp.Medias[0].Link.Url != "" {
+		log.Debugln("use media link")
+		return &model.Link{URL: resp.Medias[0].Link.Url}, nil
+	}
+
+	// Re-request the original file, never a transcoded media stream. Do not
+	// combine samples if the Drive API reports a different file revision.
+	size, gcid := file.GetSize(), file.GetHash().GetHash(hash_extend.GCID)
+	return &model.Link{
+		URL: resp.WebContentLink,
+		RefreshURL: func(ctx context.Context) (string, error) {
+			fresh, err := d.downloadFileInfo(ctx, id, false)
+			if err != nil {
+				return "", err
+			}
+			if (fresh.Id != "" && fresh.Id != id) || (fresh.Size != "" && fresh.Size != strconv.FormatInt(size, 10)) ||
+				(fresh.Hash != "" && gcid != "" && !strings.EqualFold(fresh.Hash, gcid)) {
+				return "", fmt.Errorf("pikpak: file changed during link refresh")
+			}
+			return fresh.WebContentLink, nil
+		},
+	}, nil
+}
+
+func (d *PikPak) downloadFileInfo(ctx context.Context, id string, media bool) (*File, error) {
 	var resp File
-	var url string
 	queryParams := map[string]string{
 		"_magic":         "2021",
 		"usage":          "FETCH",
 		"thumbnail_size": "SIZE_LARGE",
 	}
-	if !d.DisableMediaLink {
+	if media {
 		queryParams["usage"] = "CACHE"
 	}
-	_, err := d.request(fmt.Sprintf("https://api-drive.mypikpak.net/drive/v1/files/%s", file.GetID()),
+	_, err := d.request(fmt.Sprintf("https://api-drive.mypikpak.net/drive/v1/files/%s", id),
 		http.MethodGet, func(req *resty.Request) {
 			req.SetContext(ctx).
 				SetQueryParams(queryParams)
@@ -170,16 +199,7 @@ func (d *PikPak) Link(ctx context.Context, file model.Obj, args model.LinkArgs) 
 	if err != nil {
 		return nil, err
 	}
-	url = resp.WebContentLink
-
-	if !d.DisableMediaLink && len(resp.Medias) > 0 && resp.Medias[0].Link.Url != "" {
-		log.Debugln("use media link")
-		url = resp.Medias[0].Link.Url
-	}
-
-	return &model.Link{
-		URL: url,
-	}, nil
+	return &resp, nil
 }
 
 func (d *PikPak) MakeDir(ctx context.Context, parentDir model.Obj, dirName string) error {

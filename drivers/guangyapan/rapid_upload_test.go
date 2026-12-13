@@ -5,11 +5,15 @@ import (
 	"context"
 	"fmt"
 	"io"
+	stdnet "net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/internal/net"
@@ -131,15 +135,18 @@ func TestPutKnownHashes(t *testing.T) {
 
 // Count bytes actually read from response bodies, not just requested ranges.
 type remoteSource struct {
-	ranges []string
-	read   int64
-	closed int
-	modify func(*http.Response)
+	refresh func(context.Context) (string, error)
+	link    *model.Link
+	ranges  []string
+	read    int64
+	closed  int
+	modify  func(*http.Response)
 }
 
 func (s *remoteSource) open(t *testing.T, size int64, gcid string) *stream.SeekableStream {
 	file := sourceFile(t.Context(), size, map[*utils.HashType]string{hash_extend.GCID: gcid, utils.SHA1: testGCID})
-	ss, err := stream.NewSeekableStream(file, &model.Link{URL: "https://source.invalid/a", Header: http.Header{"X-Source": {"test"}}})
+	s.link = &model.Link{URL: "https://source.invalid/a", Header: http.Header{"X-Source": {"test"}}, RefreshURL: s.refresh}
+	ss, err := stream.NewSeekableStream(file, s.link)
 	require.NoError(t, err)
 	client := net.HttpClient()
 	old := client.Transport
@@ -150,6 +157,9 @@ func (s *remoteSource) open(t *testing.T, size int64, gcid string) *stream.Seeka
 		s.ranges = append(s.ranges, header)
 		ranges, err := http_range.ParseRange(header, size)
 		require.NoError(t, err)
+		if header == "" {
+			ranges = []http_range.Range{{Length: size}}
+		}
 		require.Len(t, ranges, 1)
 		r := ranges[0]
 		if size > 1<<20 && r.Length > 20480 {
@@ -157,6 +167,10 @@ func (s *remoteSource) open(t *testing.T, size int64, gcid string) *stream.Seeka
 		}
 		body := io.NewSectionReader(patternFile{}, r.Start, r.Length)
 		resp := &http.Response{Request: req, StatusCode: 206, ContentLength: r.Length, Header: http.Header{"Content-Range": {r.ContentRange(size)}}}
+		if header == "" {
+			resp.StatusCode = http.StatusOK
+			resp.Header.Del("Content-Range")
+		}
 		resp.Body = utils.NewReadCloser(body, func() error {
 			n, _ := body.Seek(0, io.SeekCurrent)
 			s.read += n
@@ -386,27 +400,294 @@ func TestPutStopsDuringSampling(t *testing.T) {
 		name string
 		want error
 	}{
-		{"cancel", context.Canceled}, {"truncated", io.ErrUnexpectedEOF}, {"rate limited", net.HttpStatusCodeError(429)},
+		{"cancel", context.Canceled}, {"unauthorized", net.HttpStatusCodeError(401)},
+		{"forbidden", net.HttpStatusCodeError(403)}, {"rate limited", net.HttpStatusCodeError(429)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			src := remoteSource{modify: func(r *http.Response) {
-				switch tc.want {
-				case context.Canceled:
+				if tc.want == context.Canceled {
 					cancel()
-				case io.ErrUnexpectedEOF:
-					r.Body = utils.NewReadCloser(io.LimitReader(r.Body, 1), r.Body.Close)
-				default:
-					r.StatusCode = 429
+				} else {
+					r.StatusCode = int(tc.want.(net.HttpStatusCodeError))
 				}
 			}}
 			file := src.open(t, 100003, testGCID)
 			_, err := uploadDriver(t).Put(ctx, &model.Object{}, file, nil)
 			require.ErrorIs(t, err, tc.want)
+			require.ErrorContains(t, err, "CID sample 1/3")
 			require.Equal(t, 1, src.closed)
 			require.LessOrEqual(t, src.read, int64(1))
 			require.Nil(t, file.Reader)
 		})
 	}
+}
+
+func TestCIDSampleErrors(t *testing.T) {
+	require.True(t, interruptedSample(&stdnet.OpError{Op: "read", Err: io.ErrClosedPipe}))
+	require.True(t, interruptedSample(os.ErrDeadlineExceeded))
+	require.False(t, interruptedSample(&stdnet.OpError{Op: "read", Err: context.DeadlineExceeded}))
+	require.False(t, interruptedSample(&stdnet.OpError{Op: "dial", Err: io.ErrClosedPipe}))
+
+	// A truncated local file also returns EOF, but retrying it won't help.
+	file := sourceFile(t.Context(), 100003, nil)
+	file.Reader = bytes.NewReader([]byte{1})
+	_, err := fileCID(t.Context(), file)
+	require.ErrorIs(t, err, io.EOF)
+	require.NotErrorIs(t, err, errCIDRetriesExhausted)
+}
+
+func TestCIDRetriesOnlyInterruptedRange(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const middle = "bytes=33334-53813"
+		var src remoteSource
+		src.modify = func(r *http.Response) {
+			if r.Request.Header.Get("Range") == middle && len(src.ranges) <= 3 {
+				// One short body followed by an empty one, then a valid response.
+				r.Body = utils.NewReadCloser(io.LimitReader(r.Body, int64(3-len(src.ranges))), r.Body.Close)
+			}
+		}
+		file := src.open(t, 100003, testGCID)
+		start := time.Now()
+		putFile(t, uploadDriver(t, tokenStep(pairRes, hit), pollStep), file)
+		require.Equal(t, 1100*time.Millisecond, time.Since(start))
+		require.Equal(t, []string{"bytes=0-20479", middle, middle, middle, "bytes=79523-100002"}, src.ranges)
+		require.EqualValues(t, 61441, src.read)
+		require.Equal(t, 5, src.closed)
+		require.Nil(t, file.Reader)
+	})
+}
+
+func TestCIDRefreshesOnceBeforeRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var src remoteSource
+		calls := 0
+		src.refresh = func(ctx context.Context) (string, error) {
+			calls++
+			require.Equal(t, 2, src.closed)
+			return "https://source.invalid/new", nil
+		}
+		start := time.Now()
+		src.modify = func(r *http.Response) {
+			n := len(src.ranges)
+			if n <= 2 {
+				require.Equal(t, "/a", r.Request.URL.Path)
+			} else {
+				require.Equal(t, "/new", r.Request.URL.Path)
+			}
+			if n == 3 {
+				require.Zero(t, time.Since(start)) // Reissued immediately.
+			}
+			if n == 2 || n == 4 { // Middle, then last segment.
+				r.Body = utils.NewReadCloser(io.LimitReader(r.Body, 0), r.Body.Close)
+			}
+		}
+		file := src.open(t, 100003, testGCID)
+		putFile(t, uploadDriver(t, tokenStep(pairRes, hit), pollStep), file)
+		require.Equal(t, 1, calls)
+		require.Equal(t, "https://source.invalid/a", src.link.URL)
+		require.Equal(t, []string{"bytes=0-20479", "bytes=33334-53813", "bytes=33334-53813", "bytes=79523-100002", "bytes=79523-100002"}, src.ranges)
+		require.Equal(t, 300*time.Millisecond, time.Since(start))
+		require.EqualValues(t, 61440, src.read)
+	})
+}
+
+func TestCIDRefreshFallback(t *testing.T) {
+	for _, tc := range []struct {
+		status, url string
+		retries     int
+	}{
+		{"changed", "https://source.invalid/new", 3},
+		{"same", "https://source.invalid/a", 3},
+		{"failed", "", 2},
+	} {
+		t.Run(tc.status, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var src remoteSource
+				calls := 0
+				src.refresh = func(context.Context) (string, error) {
+					calls++
+					return tc.url, nil
+				}
+				src.modify = func(r *http.Response) {
+					want := src.link.URL
+					if len(src.ranges) > 1 && tc.url != "" {
+						want = tc.url
+					}
+					require.Equal(t, want, r.Request.URL.String())
+					if r.Request.Header.Get("Range") != "" {
+						r.Body = utils.NewReadCloser(io.LimitReader(r.Body, 0), r.Body.Close)
+					}
+				}
+				file := src.open(t, 100003, testGCID)
+				trace := &uploadTrace{}
+				ctx := context.WithValue(t.Context(), uploadTraceKey{}, trace)
+				d := uploadDriver(t, tokenStep(md5Res, hit))
+				_, err := d.prepareUpload(ctx, "dir", "a.bin", file, nil)
+				require.NoError(t, err)
+				require.Equal(t, 1, calls)
+				require.Equal(t, tc.status, trace.linkRefresh)
+				require.Equal(t, tc.retries, trace.sampleRetries)
+				require.Equal(t, 1100*time.Millisecond, trace.sampleTime)
+				require.Equal(t, []string{"bytes=0-100002", ""}, src.ranges[tc.retries+1:])
+			})
+		})
+	}
+}
+
+func TestCIDCancelDuringRefresh(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	src := remoteSource{refresh: func(context.Context) (string, error) {
+		cancel()
+		return "https://source.invalid/new", nil
+	}, modify: func(r *http.Response) {
+		r.Body = utils.NewReadCloser(io.LimitReader(r.Body, 0), r.Body.Close)
+	}}
+	file := src.open(t, 100003, testGCID)
+	_, err := fileCID(ctx, file)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, 1, src.closed)
+}
+
+func TestCIDRetryExhaustionFallsBackToMD5(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		src := remoteSource{modify: func(r *http.Response) {
+			if r.Request.Header.Get("Range") == "bytes=79523-100002" {
+				r.Body = utils.NewReadCloser(io.LimitReader(r.Body, 1), r.Body.Close)
+			}
+		}}
+		file := src.open(t, 100003, testGCID)
+		d := uploadDriver(t, tokenStep(md5Res, hit), pollStep)
+		trace := &uploadTrace{}
+		ctx := context.WithValue(t.Context(), uploadTraceKey{}, trace)
+		token, err := d.prepareUpload(ctx, "dir", "a.bin", file, nil)
+		require.NoError(t, err)
+		require.True(t, token.AlreadyDone)
+		require.NoError(t, d.waitUploadTaskInfo(ctx, token.TaskID))
+		require.Equal(t, "retries_exhausted", trace.cid)
+		require.Equal(t, 2, trace.sampleRetries)
+		require.True(t, trace.fullMD5)
+		require.Equal(t, []string{"bytes=0-20479", "bytes=33334-53813", "bytes=79523-100002", "bytes=79523-100002", "bytes=79523-100002", "bytes=0-100002"}, src.ranges)
+		require.NoError(t, file.Close())
+		require.EqualValues(t, 2*20480+3+100003, src.read)
+	})
+}
+
+// Some sources return valid 206 headers but close every ranged response at
+// byte zero, including requests for the entire file. Exercise real HTTP EOFs.
+func TestCIDEmptyRangesRetryWithoutRange(t *testing.T) {
+	const size = 100003
+	var ranged, plain atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Source") != "test" {
+			t.Error("missing source header")
+		}
+		if h := r.Header.Get("Range"); h != "" {
+			ranged.Add(1)
+			ranges, err := http_range.ParseRange(h, size)
+			if err != nil || len(ranges) != 1 {
+				t.Errorf("unexpected Range %q", h)
+				return
+			}
+			w.Header().Set("Content-Range", ranges[0].ContentRange(size))
+			w.Header().Set("Content-Length", fmt.Sprint(ranges[0].Length))
+			w.WriteHeader(http.StatusPartialContent)
+			return // No body: net/http reports unexpected EOF.
+		}
+		plain.Add(1)
+		w.Header().Set("Content-Length", fmt.Sprint(size))
+		_, _ = io.Copy(w, io.NewSectionReader(patternFile{}, 0, size))
+	}))
+	defer server.Close()
+	fs := sourceFile(t.Context(), size, map[*utils.HashType]string{hash_extend.GCID: testGCID})
+	file, err := stream.NewSeekableStream(fs, &model.Link{URL: server.URL, Header: http.Header{"X-Source": {"test"}}})
+	require.NoError(t, err)
+	defer file.Close()
+	putFile(t, uploadDriver(t, tokenStep(md5Res, hit), pollStep), file)
+	require.EqualValues(t, 4, ranged.Load()) // Three samples, one full range.
+	require.EqualValues(t, 1, plain.Load())
+}
+
+func TestCIDRetryExhaustionReusesPendingUpload(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		src := remoteSource{modify: func(r *http.Response) {
+			r.Body = utils.NewReadCloser(io.LimitReader(r.Body, 1), r.Body.Close)
+		}}
+		file := src.open(t, 100003, testGCID)
+		file.Obj = sourceFile(t.Context(), 100003, map[*utils.HashType]string{utils.MD5: testMD5, hash_extend.GCID: testGCID}).Obj
+		d := uploadDriver(t, tokenStep(md5Res, fmt.Sprintf(miss, "oss.invalid")))
+		token, err := d.prepareUpload(t.Context(), "dir", "a.bin", file, nil)
+		require.NoError(t, err)
+		require.Equal(t, "pending", token.TaskID)
+		require.Equal(t, 3, src.closed)
+		require.EqualValues(t, 3, src.read)
+		require.Nil(t, file.Reader)
+	})
+}
+
+func TestCIDFullGETRetryBoundaries(t *testing.T) {
+	const sample, full = "bytes=0-20479", "bytes=0-100002"
+	for _, tc := range []struct {
+		name string
+		want []string
+	}{
+		{"partial", []string{sample, sample, sample, full, "bytes=7-100002"}},
+		{"wrong length", []string{sample, sample, sample, full, "", full}},
+		{"rate limited", []string{sample, sample, sample, full, ""}},
+		{"all empty", []string{sample, sample, sample, full, "", full, full, full, full}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var src remoteSource
+				src.modify = func(r *http.Response) {
+					h := r.Request.Header.Get("Range")
+					switch {
+					case h == full && tc.name == "partial":
+						r.Body = utils.NewReadCloser(io.LimitReader(r.Body, 7), r.Body.Close)
+					case h == "" && tc.name == "rate limited":
+						r.StatusCode = http.StatusTooManyRequests
+					case h == "" && tc.name == "wrong length":
+						r.ContentLength--
+					case len(src.ranges) <= 4 || tc.name == "all empty":
+						r.Body = utils.NewReadCloser(io.LimitReader(r.Body, 0), r.Body.Close)
+					}
+				}
+				file := src.open(t, 100003, testGCID)
+				if tc.name == "rate limited" {
+					_, err := uploadDriver(t).Put(t.Context(), &model.Object{}, file, nil)
+					require.ErrorIs(t, err, net.HttpStatusCodeError(429))
+				} else if tc.name == "all empty" {
+					_, err := uploadDriver(t).Put(t.Context(), &model.Object{}, file, nil)
+					require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+					require.ErrorContains(t, err, "cache source for MD5")
+				} else {
+					putFile(t, uploadDriver(t, tokenStep(md5Res, hit), pollStep), file)
+					require.NoError(t, file.Close())
+					require.EqualValues(t, 100003, src.read)
+				}
+				require.Equal(t, tc.want, src.ranges)
+			})
+		})
+	}
+}
+
+func TestCIDCancelDuringRetryDelay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		src := remoteSource{modify: func(r *http.Response) {
+			r.Body = utils.NewReadCloser(io.LimitReader(r.Body, 1), r.Body.Close)
+		}}
+		file := src.open(t, 100003, testGCID)
+		start := time.Now()
+		time.AfterFunc(50*time.Millisecond, cancel)
+		_, err := uploadDriver(t).Put(ctx, &model.Object{}, file, nil)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, 50*time.Millisecond, time.Since(start))
+		require.Equal(t, 1, src.closed)
+		require.EqualValues(t, 1, src.read)
+		require.Nil(t, file.Reader)
+	})
 }

@@ -29,6 +29,8 @@ type Link struct {
 	URL         string        `json:"url"`    // most common way
 	Header      http.Header   `json:"header"` // needed header (for url)
 	RangeReader RangeReaderIF `json:"-"`      // recommended way if can't use URL
+	// RefreshURL optionally reacquires a direct URL for the same file and headers.
+	RefreshURL func(context.Context) (string, error) `json:"-"`
 
 	Expiration *time.Duration // local cache expiration; not transferred by Clone
 
@@ -46,6 +48,7 @@ type Link struct {
 func (l *Link) Clone() *Link {
 	return &Link{
 		URL:              l.URL,
+		RefreshURL:       l.RefreshURL,
 		Header:           l.Header,
 		RangeReader:      l.RangeReader,
 		Concurrency:      l.Concurrency,
