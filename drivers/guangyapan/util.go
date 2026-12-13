@@ -50,8 +50,12 @@ func (d *GuangYaPan) postAPI(ctx context.Context, path string, body any, out any
 	if err := d.ensureAccessToken(ctx); err != nil {
 		return err
 	}
+	start := time.Now()
 	if err := d.apiRateLimitWait(ctx, path); err != nil {
 		return err
+	}
+	if trace := uploadTraceFrom(ctx); trace != nil {
+		trace.apiWait += time.Since(start)
 	}
 	post := func() (*resty.Response, error) {
 		req := d.apiClient.R().SetContext(ctx).
@@ -134,6 +138,17 @@ func (d *GuangYaPan) waitTaskDone(ctx context.Context, taskID string) error {
 // --- Upload helpers ---
 
 func (d *GuangYaPan) getUploadToken(ctx context.Context, parentID, name string, res uploadResource) (*uploadTokenData, error) {
+	trace := uploadTraceFrom(ctx)
+	if trace != nil {
+		switch {
+		case res.GCID != "":
+			trace.method = "gcid+cid"
+		case res.MD5 != "":
+			trace.method = "md5"
+		default:
+			trace.method = "size"
+		}
+	}
 	var out uploadTokenResp
 	err := d.postAPI(ctx, uploadTokenPath, map[string]any{
 		"capacity": 2,
@@ -143,6 +158,9 @@ func (d *GuangYaPan) getUploadToken(ctx context.Context, parentID, name string, 
 	}, &out)
 	if err != nil {
 		return nil, uploadStateError{err}
+	}
+	if trace != nil {
+		trace.responses = append(trace.responses, fmt.Sprintf("%s:%d", trace.method, out.Code))
 	}
 	msg := strings.TrimSpace(out.Msg)
 	// GCID+CID requires code 156. Keep the legacy completion messages for MD5.
@@ -196,7 +214,11 @@ func (d *GuangYaPan) waitUploadTaskInfo(ctx context.Context, taskID string) erro
 		maxTry   = 300
 		interval = 1 * time.Second
 	)
+	trace := uploadTraceFrom(ctx)
 	for i := 0; i < maxTry; i++ {
+		if trace != nil {
+			trace.polls++
+		}
 		var out taskInfoResp
 		if err := d.postAPI(ctx, "/nd.bizuserres.s/v1/file/get_info_by_task_id", map[string]any{
 			"taskId": taskID,
@@ -209,6 +231,9 @@ func (d *GuangYaPan) waitUploadTaskInfo(ctx context.Context, taskID string) erro
 				return uploadStateError{fmt.Errorf("upload task failed: %s", strings.TrimSpace(out.Msg))}
 			}
 			if strings.TrimSpace(out.Data.FileID) != "" {
+				if trace != nil {
+					trace.confirmed = true
+				}
 				return nil
 			}
 		case 145, 146, 147, 155, 163:

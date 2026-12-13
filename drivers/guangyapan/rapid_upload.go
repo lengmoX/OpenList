@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
@@ -14,6 +15,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	hash_extend "github.com/OpenListTeam/OpenList/v4/pkg/utils/hash"
 	"github.com/OpenListTeam/tache"
+	log "github.com/sirupsen/logrus"
 )
 
 const (
@@ -51,11 +53,15 @@ func validHex(s string, width int) string {
 }
 
 func fileCID(ctx context.Context, file model.FileStreamer) (string, error) {
+	trace := uploadTraceFrom(ctx)
 	// HashInfo uses pointer keys. CID is optional and is not a whole-file SHA1
 	// or a registered streaming hash in OpenList.
 	for ht, value := range file.GetHash().All() {
 		if ht != nil && strings.EqualFold(ht.Name, "cid") {
 			if cid := validHex(value, 2*sha1.Size); cid != "" {
+				if trace != nil {
+					trace.cid = "metadata"
+				}
 				return strings.ToUpper(cid), nil
 			}
 		}
@@ -70,9 +76,24 @@ func fileCID(ctx context.Context, file model.FileStreamer) (string, error) {
 	}
 	h := sha1.New()
 	buf := make([]byte, length)
+	if trace != nil {
+		start := time.Now()
+		defer func() { trace.sampleTime = time.Since(start) }()
+		trace.cid = "sampled"
+	}
 	for _, off := range offsets {
 		if err := stream.ReadRangeStrict(ctx, file, off, buf); err != nil {
+			if trace != nil {
+				trace.cid = "read_error"
+				if errors.Is(err, errors.ErrUnsupported) {
+					trace.cid = "unsupported"
+				}
+			}
 			return "", err
+		}
+		if trace != nil && length > 0 {
+			trace.offsets = append(trace.offsets, off)
+			trace.sampleBytes += length
 		}
 		h.Write(buf)
 	}
@@ -102,6 +123,10 @@ func (d *GuangYaPan) prepareUpload(ctx context.Context, parentID, name string, f
 	hashes := file.GetHash()
 	md5sum := strings.ToLower(validHex(hashes.GetHash(utils.MD5), utils.MD5.Width))
 	gcid := strings.ToUpper(validHex(hashes.GetHash(hash_extend.GCID), hash_extend.GCID.Width))
+	trace := uploadTraceFrom(ctx)
+	if trace != nil {
+		trace.hasGCID, trace.hasMD5 = gcid != "", md5sum != ""
+	}
 	var md5Token *uploadTokenData
 	var err error
 	if md5sum != "" {
@@ -144,10 +169,49 @@ func (d *GuangYaPan) prepareUpload(ctx context.Context, parentID, name string, f
 	}
 	// Only now may the original upload path read and cache the full source.
 	if !file.IsForceStreamUpload() {
+		if trace != nil {
+			trace.fullMD5 = true
+		}
 		_, md5sum, err = stream.CacheFullAndHash(file, up, utils.MD5)
 		if err != nil {
 			return nil, err
 		}
 	}
 	return d.getUploadToken(ctx, parentID, name, uploadResource{Size: size, MD5: md5sum})
+}
+
+// One summary per Put, so concurrent copies never mix events. Do not include
+// names, hashes, request URLs, task IDs, credentials or raw upstream errors.
+type uploadTraceKey struct{}
+
+type uploadTrace struct {
+	started                 time.Time
+	hasGCID, hasMD5         bool
+	cid, method             string
+	offsets                 []int64
+	sampleBytes             int64 // Completed ranges only, not wire traffic.
+	sampleTime, apiWait     time.Duration
+	responses               []string
+	polls                   int
+	fullMD5, oss, confirmed bool
+}
+
+func uploadTraceFrom(ctx context.Context) *uploadTrace {
+	trace, _ := ctx.Value(uploadTraceKey{}).(*uploadTrace)
+	return trace
+}
+
+func (t *uploadTrace) log(ctx context.Context, size int64) {
+	result := "unconfirmed"
+	switch {
+	case t.confirmed && t.oss:
+		result = "uploaded"
+	case t.confirmed:
+		result = "instant"
+	case ctx.Err() != nil:
+		result = "canceled"
+	}
+	log.Infof("[GuangYaPan] upload result=%s method=%s size=%d source_gcid=%t source_md5=%t cid=%s offsets=%v sample_bytes=%d sample_ms=%d responses=%v full_md5=%t oss=%t polls=%d api_wait_ms=%d put_ms=%d",
+		result, t.method, size, t.hasGCID, t.hasMD5, t.cid, t.offsets, t.sampleBytes, t.sampleTime.Milliseconds(),
+		t.responses, t.fullMD5, t.oss, t.polls, t.apiWait.Milliseconds(), time.Since(t.started).Milliseconds())
 }

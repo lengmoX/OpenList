@@ -18,6 +18,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	hash_extend "github.com/OpenListTeam/OpenList/v4/pkg/utils/hash"
 	"github.com/OpenListTeam/tache"
+	log "github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/require"
 )
 
@@ -181,6 +182,42 @@ func TestPutLargeRemoteCID(t *testing.T) {
 	require.Equal(t, 3, src.closed)
 	require.Nil(t, file.Reader)
 	t.Logf("10 GiB source: %d requests, %d bytes read, %d bodies closed", len(src.ranges), src.read, src.closed)
+}
+
+func TestUploadDiagnostics(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		steps []apiStep
+		want  []string
+	}{
+		{"instant", []apiStep{tokenStep(pairRes, hit), pollStep}, []string{"result=instant method=gcid+cid", "responses=[gcid+cid:156]", "full_md5=false oss=false polls=1"}},
+		{"fallback", []apiStep{tokenStep(pairRes, fmt.Sprintf(miss, "oss.invalid")), clearStep, tokenStep(md5Res, hit), pollStep}, []string{"result=instant method=md5", "responses=[gcid+cid:0 md5:156]", "full_md5=true oss=false"}},
+		{"poll error", []apiStep{tokenStep(pairRes, hit), {pollStep.path, pollStep.body, `{"code":112,"msg":"sensitive detail"}`}}, []string{"result=unconfirmed", "responses=[gcid+cid:156]"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var output bytes.Buffer
+			old := log.StandardLogger().Out
+			log.SetOutput(&output)
+			t.Cleanup(func() { log.SetOutput(old) })
+			var src remoteSource
+			file := src.open(t, 100003, testGCID)
+			_, err := uploadDriver(t, tc.steps...).Put(t.Context(), &model.Object{ID: "dir"}, file, nil)
+			if tc.name == "poll error" {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			line := output.String()
+			require.Equal(t, 1, strings.Count(line, "[GuangYaPan] upload"))
+			require.Contains(t, line, "cid=sampled offsets=[0 33334 79523] sample_bytes=61440")
+			for _, field := range tc.want {
+				require.Contains(t, line, field)
+			}
+			for _, private := range []string{testGCID, testCID, testMD5, "source.invalid", "a.bin", "sensitive detail", "test-access-token"} {
+				require.NotContains(t, line, private)
+			}
+		})
+	}
 }
 
 func TestPutFallsBackToMD5(t *testing.T) {
