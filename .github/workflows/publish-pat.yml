@@ -20,6 +20,8 @@ jobs:
     timeout-minutes: 45
     env:
       IMAGE: ghcr.io/lengmox/openlist
+      # A non-v backend version makes OpenList run every historical upgrade patch on startup.
+      BACKEND_VERSION: v4.2.10
       WEB_VERSION: v4.2.10
       WEB_SHA256: 4e137046ef350ca847bff145824ed2ffe9948a05c39a6e269b80c69eb13fc636
       DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
@@ -45,7 +47,7 @@ jobs:
         run: |
           conf=github.com/OpenListTeam/OpenList/v4/internal/conf
           revision=${GITHUB_SHA:0:12}
-          flags="-s -w -X $conf.Version=pat-gcid-$revision -X $conf.GitCommit=$revision -X $conf.WebVersion=$WEB_VERSION -X $conf.BuiltAt=$(date -u +%FT%TZ)"
+          flags="-s -w -X $conf.Version=${BACKEND_VERSION}-pat-gcid-$revision -X $conf.GitCommit=$revision -X $conf.WebVersion=$WEB_VERSION -X $conf.BuiltAt=$(date -u +%FT%TZ)"
           for arch in amd64 arm64; do
             GOARCH=$arch go build -trimpath -tags jsoniter -ldflags "$flags" -o "build/linux/$arch/openlist" .
           done
